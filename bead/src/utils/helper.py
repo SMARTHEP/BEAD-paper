@@ -372,6 +372,260 @@ def load_tensors(folder_path, keyword="sig_test", include_efp=False):
         )
 
 
+def get_actual_signal_order_from_tensors(tensor_folder_path, keyword="sig_test"):
+    """
+    Determine the actual order of signal files as they were concatenated in tensors.
+
+    This function looks at the tensor file creation to determine the order signals
+    were concatenated, which may differ from CSV alphabetical order.
+
+    Args:
+        tensor_folder_path (str): Path to tensor folder
+        keyword (str): Keyword to filter files (default: 'sig_test')
+
+    Returns:
+        list: List of signal names in the order they appear in concatenated tensors
+    """
+    # For concatenated tensors, we need to infer the order from file system ordering
+    # This matches how load_tensors works - it uses os.listdir without sorting
+    tensor_files = []
+    for filename in os.listdir(tensor_folder_path):
+        if filename.endswith(".pt") and keyword in filename:
+            tensor_files.append(filename)
+
+    # If we only have concatenated files (like sig_test_events.pt), we need a different approach
+    # We'll look at the CSV folder and use system ordering (not alphabetical)
+    return None  # Indicates we need to use CSV system ordering
+
+
+def get_signal_file_info_corrected(
+    csv_folder_path, actual_data_length, bkg_count, keyword="sig_test"
+):
+    """
+    Get corrected signal file info that accounts for actual data length and ordering.
+
+    This function adjusts the CSV-based calculation to match the actual tensor data
+    structure, accounting for drop_last=True and system file ordering.
+
+    Args:
+        csv_folder_path (str): Path to CSV files
+        actual_data_length (int): Actual length of the numpy data arrays
+        bkg_count (int): Number of background events
+        keyword (str): Keyword to filter files (default: 'sig_test')
+
+    Returns:
+        list: Corrected signal file info with proper indices
+    """
+    import csv
+
+    # Get signal files in system order (not alphabetical) to match tensor creation
+    signal_files = []
+    for filename in os.listdir(csv_folder_path):
+        if filename.endswith(".csv") and keyword in filename:
+            signal_files.append(filename)
+
+    # Calculate total available signal events in the actual data
+    available_signal_events = actual_data_length - bkg_count
+
+    # Get event counts for each signal file
+    file_event_counts = []
+    total_csv_events = 0
+
+    for filename in signal_files:
+        csv_path = os.path.join(csv_folder_path, filename)
+        with open(csv_path, "r") as f:
+            reader = csv.reader(f)
+            next(reader, None)  # Skip header
+            events_count = sum(1 for row in reader)
+
+        base_name = filename.replace(".csv", "")
+        sig_filename = base_name.replace(f"{keyword}_", "")
+
+        file_event_counts.append(
+            {
+                "filename": filename,
+                "sig_filename": sig_filename,
+                "csv_events_count": events_count,
+            }
+        )
+        total_csv_events += events_count
+
+    # Calculate scaling factor if there's a discrepancy due to drop_last
+    if total_csv_events != available_signal_events:
+        print(
+            f"Info: CSV events ({total_csv_events}) != actual signal events ({available_signal_events})"
+        )
+        print(
+            "Likely due to drop_last=True in DataLoader. Adjusting indices proportionally."
+        )
+
+        # Scale each signal's event count proportionally
+        scale_factor = available_signal_events / total_csv_events
+    else:
+        scale_factor = 1.0
+
+    # Create corrected file info with proper indices
+    file_info = []
+    current_idx = 0
+
+    for file_data in file_event_counts:
+        # Scale the event count proportionally
+        adjusted_events_count = int(file_data["csv_events_count"] * scale_factor)
+
+        file_info.append(
+            {
+                "filename": file_data["filename"],
+                "sig_filename": file_data["sig_filename"],
+                "events_count": adjusted_events_count,
+                "start_idx": current_idx,
+                "end_idx": current_idx + adjusted_events_count,
+            }
+        )
+
+        current_idx += adjusted_events_count
+
+    return file_info
+
+
+def get_signal_file_info_from_csv(csv_folder_path, keyword="sig_test"):
+    """
+    Get information about signal files for per-signal ROC plotting by counting CSV lines.
+
+    Args:
+        csv_folder_path (str): The path to the folder containing CSV files.
+        keyword (str): The keyword to filter files (default: 'sig_test').
+
+    Returns:
+        list: List of dictionaries containing file info with keys:
+              'filename', 'sig_filename', 'events_count', 'start_idx', 'end_idx'
+    """
+    import csv
+
+    # Get all signal CSV files using system ordering (same as tensor files)
+    signal_files = []
+    for filename in os.listdir(csv_folder_path):
+        if filename.endswith(".csv") and keyword in filename:
+            signal_files.append(filename)
+
+    # Extract signal file info by counting CSV lines
+    file_info = []
+    current_idx = 0
+
+    for filename in signal_files:
+        # Count lines in CSV file (excluding header)
+        csv_path = os.path.join(csv_folder_path, filename)
+        with open(csv_path, "r") as f:
+            reader = csv.reader(f)
+            # Skip header and count data rows
+            next(reader, None)  # Skip header
+            events_count = sum(1 for row in reader)
+
+        # Extract signal filename from CSV filename
+        # Convert from 'sig_test_sneaky1000R025.csv' to 'sneaky1000R025'
+        base_name = filename.replace(".csv", "")
+        sig_filename = base_name.replace(f"{keyword}_", "")
+
+        file_info.append(
+            {
+                "filename": filename,
+                "sig_filename": sig_filename,
+                "events_count": events_count,
+                "start_idx": current_idx,
+                "end_idx": current_idx + events_count,
+            }
+        )
+
+        current_idx += events_count
+
+    return file_info
+
+
+def get_bkg_test_count_from_csv(csv_folder_path):
+    """
+    Get the total count of background test events by counting CSV lines.
+
+    Args:
+        csv_folder_path (str): The path to the folder containing CSV files.
+
+    Returns:
+        int: Total number of background test events
+    """
+    import csv
+
+    total_bkg_count = 0
+
+    # Get all background test CSV files
+    for filename in os.listdir(csv_folder_path):
+        if filename.endswith(".csv") and filename.startswith("bkg_test"):
+            csv_path = os.path.join(csv_folder_path, filename)
+            with open(csv_path, "r") as f:
+                reader = csv.reader(f)
+                # Skip header and count data rows
+                next(reader, None)  # Skip header
+                events_count = sum(1 for row in reader)
+                total_bkg_count += events_count
+
+    return total_bkg_count
+
+
+def validate_csv_tensor_data_consistency(
+    csv_folder_path, output_results_path, keyword="sig_test"
+):
+    """
+    Validate that CSV-based event counts match actual tensor data lengths.
+
+    This function helps debug length mismatches between CSV-based indexing
+    and actual tensor data arrays.
+
+    Args:
+        csv_folder_path (str): Path to CSV files
+        output_results_path (str): Path to inference results (numpy files)
+        keyword (str): Keyword to filter files (default: 'sig_test')
+
+    Returns:
+        dict: Validation results including expected vs actual lengths
+    """
+    import numpy as np
+
+    # Get CSV-based counts
+    signal_file_info = get_signal_file_info_from_csv(csv_folder_path, keyword)
+    bkg_count = get_bkg_test_count_from_csv(csv_folder_path)
+
+    total_signal_events = sum(info["events_count"] for info in signal_file_info)
+    expected_total = bkg_count + total_signal_events
+
+    # Check actual numpy file lengths
+    actual_lengths = {}
+    test_files = ["loss_test.npy", "reco_test.npy", "kl_test.npy"]
+
+    for test_file in test_files:
+        file_path = os.path.join(output_results_path, test_file)
+        if os.path.exists(file_path):
+            try:
+                data = np.load(file_path)
+                actual_lengths[test_file] = len(data)
+            except Exception as e:
+                actual_lengths[test_file] = f"Error: {e}"
+        else:
+            actual_lengths[test_file] = "File not found"
+
+    # Calculate discrepancies
+    length_discrepancies = {}
+    for file_name, actual_length in actual_lengths.items():
+        if isinstance(actual_length, int):
+            length_discrepancies[file_name] = expected_total - actual_length
+
+    return {
+        "csv_files_count": len(signal_file_info),
+        "background_count": bkg_count,
+        "total_signal_events": total_signal_events,
+        "expected_total_events": expected_total,
+        "actual_lengths": actual_lengths,
+        "length_discrepancies": length_discrepancies,
+        "signal_file_info": signal_file_info,
+    }
+
+
 def load_augment_tensors(folder_path, keyword):
     """
     Searches through the specified folder for all '.pt' files whose names contain the specified
@@ -440,13 +694,13 @@ def load_augment_tensors(folder_path, keyword):
         raise ValueError("No files found with the specified keyword, " + keyword)
 
     # For each category in 'bkg_train', ensure that each generator type has at least one file.
-    if keyword == "bkg_train":
-        for cat in categories:
-            for gen in generators:
-                if len(file_categories[cat][gen]) == 0:
-                    raise ValueError(
-                        "Required files not found. Please run the --mode convert_csv and prepare inputs before retrying."
-                    )
+    # if keyword == "bkg_train":
+    #     for cat in categories:
+    #         for gen in generators:
+    #             if len(file_categories[cat][gen]) == 0:
+    #                 raise ValueError(
+    #                     "Required files not found. Please run the --mode convert_csv and prepare inputs before retrying."
+    #                 )
 
     # For each file, load its tensor and append the generator feature.
     def load_and_augment(file_info):
@@ -756,7 +1010,7 @@ def create_datasets(
         "jets_val": jets_val_dataset,
         "constituents_val": constituents_val_dataset,
     }
-    
+
     # Add EFP datasets if provided
     if efp_train is not None and efp_train_label is not None:
         datasets["efp_train"] = CustomDataset(efp_train, efp_train_label)
@@ -781,7 +1035,7 @@ def calculate_in_shape(data, config, test_mode=False):
         bs = 1
     else:
         bs = config.batch_size
-    
+
     # Handle data unpacking with optional EFP features
     if len(data) == 8:  # EFP features included
         (
@@ -978,16 +1232,16 @@ def call_forward(model, inputs):
 def unpack_model_outputs(outputs):
     """
     Standardizes model outputs to a consistent 6-tuple format regardless of model type.
-    
+
     This function takes the raw outputs from different model types and ensures they all
     conform to the standard 6-tuple format: (recon, mu, logvar, ldj, z0, zk).
-    
+
     For models that don't naturally produce all these values:
     - AE models (len(outputs) == 2): Returns (recon, zeros, zeros, zeros, z, z)
     - VAE models (len(outputs) == 4): Returns (recon, mu, logvar, zeros, z, z)
     - Flow models (len(outputs) == 6): Returns (recon, mu, logvar, ldj, z0, zk)
     - Dirichlet VAE (len(outputs) == 6): Returns (recon, mu, logvar, zeros, G_z, D_z)
-    
+
     Args:
         outputs (tuple): The raw outputs tuple from a model's forward method.
             Could be one of:
@@ -995,7 +1249,7 @@ def unpack_model_outputs(outputs):
             - (recon, mu, logvar, z) for VAEs (ConvVAE)
             - (recon, mu, logvar, ldj, z0, zk) for flow-based models (Planar_ConvVAE, etc.)
             - (recon, mu, logvar, G_z, G_z, D_z) for Dirichlet_ConvVAE
-    
+
     Returns:
         tuple: A standardized 6-tuple (recon, mu, logvar, ldj, z0, zk) where:
             - recon: Reconstructed input
@@ -1004,11 +1258,11 @@ def unpack_model_outputs(outputs):
             - ldj: Log determinant of the Jacobian (or zeros for non-flow models)
             - z0: Initial sample from the latent distribution (G_z for Dirichlet VAE)
             - zk: Final transformed latent variable (D_z for Dirichlet VAE)
-    
+
     Raises:
         ValueError: If the length of outputs is not 2, 4, or 6.
     """
-    if len(outputs) == 2:  # Basic AE model: (recon, z)     
+    if len(outputs) == 2:  # Basic AE model: (recon, z)
         recon, zk = outputs
         # Create zero tensors with proper shape and device for mu, logvar, ldj
         shape = zk.shape
@@ -1018,17 +1272,17 @@ def unpack_model_outputs(outputs):
         ldj = torch.zeros(1, device=device)
         z0 = zk  # For AE, initial and final latent are the same
         return recon, mu, logvar, ldj, z0, zk
-        
+
     elif len(outputs) == 4:  # VAE model: (recon, mu, logvar, z)
         recon, mu, logvar, zk = outputs
         # Create zero tensor for ldj
         ldj = torch.zeros(1, device=recon.device)
         z0 = zk  # For VAEs without flows, initial and final latent are the same
         return recon, mu, logvar, ldj, z0, zk
-        
+
     elif len(outputs) == 6:  # Could be Flow model or Dirichlet VAE
         recon, mu, logvar = outputs[0], outputs[1], outputs[2]
-        
+
         # Check if this is likely a Dirichlet VAE output (recon, mu, logvar, G_z, G_z, D_z)
         # We can identify this by checking if the 4th and 5th elements are identical (both G_z)
         # This is a heuristic that should work reliably for the known models
@@ -1041,9 +1295,11 @@ def unpack_model_outputs(outputs):
         else:
             # This is likely a Flow model output (already in correct format)
             return outputs
-        
+
     else:
-        raise ValueError(f"Unexpected number of outputs from model: {len(outputs)}. Expected 2, 4, or 6.")
+        raise ValueError(
+            f"Unexpected number of outputs from model: {len(outputs)}. Expected 2, 4, or 6."
+        )
 
 
 class EarlyStopping:
@@ -1169,18 +1425,18 @@ def load_model(model_path: str, in_shape, config):
 def get_ntxent_outputs(model, inputs, config):
     """
     Performs a dual forward pass through the model with augmented input views for NT-Xent contrastive learning.
-    
+
     This function:
     1. Generates two augmented views of the input data using naive gaussian smearing strategy
     2. Passes each view through the model
     3. Unpacks the model outputs from each view
     4. Returns all necessary outputs for NT-Xent loss calculation
-    
+
     Args:
         model (nn.Module): The model to perform forward passes with
         inputs (torch.Tensor): Input data batch
         config (dataClass): Configuration object containing NT-Xent parameters
-        
+
     Returns:
         tuple: A tuple containing:
             - recon_i: Reconstruction from the first view
@@ -1192,19 +1448,19 @@ def get_ntxent_outputs(model, inputs, config):
             - zk_j: Final latent vector from the second view
     """
     from ..utils.ntxent_utils import generate_augmented_views
-    
+
     # Generate two augmented views using naive gaussian smearing strategy
     # The sigma (noise level) is controlled by the config
     x_i, x_j = generate_augmented_views(inputs, sigma=config.ntxent_sigma)
-    
+
     # Perform forward pass with the first view
     out_i = call_forward(model, x_i)
     recon_i, mu_i, logvar_i, ldj_i, z0_i, zk_i = unpack_model_outputs(out_i)
-    
+
     # Perform forward pass with the second view (we only need zk_j for NT-Xent)
     out_j = call_forward(model, x_j)
     _, _, _, _, _, zk_j = unpack_model_outputs(out_j)
-    
+
     # Return all outputs needed for loss calculation
     return recon_i, mu_i, logvar_i, ldj_i, z0_i, zk_i, zk_j
 

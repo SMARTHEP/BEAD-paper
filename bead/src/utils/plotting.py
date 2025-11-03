@@ -752,7 +752,7 @@ def plot_roc_curve(config, paths, verbose: bool = False):
     # Store ROC data for potential overlay with current project
     current_project_roc = {}
 
-    if not config.skip_to_roc:
+    if not config.overlay_roc:
         # Load ground truth binary labels from 'label.npy'
         label_path = os.path.join(
             paths["output_path"], "results", "test_" + config.input_level + "_label.npy"
@@ -822,6 +822,173 @@ def plot_roc_curve(config, paths, verbose: bool = False):
         save_filename = os.path.join(paths["output_path"], "plots", "loss", "roc.pdf")
         plt.savefig(save_filename)
         plt.close()
+
+        # Generate per-signal ROC plots if enabled
+        if hasattr(config, "plot_roc_per_signal") and config.plot_roc_per_signal:
+            if verbose:
+                print("Generating per-signal ROC plots...")
+
+            # Get signal file information from CSV files
+            try:
+                from . import helper
+
+                csv_path = os.path.join(paths["data_path"], "csv")
+                bkg_count = helper.get_bkg_test_count_from_csv(csv_path)
+
+                # Check actual data length first
+                output_dir = os.path.join(paths["output_path"], "results")
+                loss_file_path = os.path.join(output_dir, "loss_test.npy")
+
+                if os.path.exists(loss_file_path):
+                    actual_data_length = len(np.load(loss_file_path))
+
+                    # Use corrected signal file info that accounts for actual data length
+                    signal_file_info = helper.get_signal_file_info_corrected(
+                        csv_path, actual_data_length, bkg_count, "sig_test"
+                    )
+
+                    if verbose:
+                        print(f"Actual data length: {actual_data_length}")
+                        print(f"Background events: {bkg_count}")
+                        print(
+                            f"Available signal events: {actual_data_length - bkg_count}"
+                        )
+                else:
+                    # Fallback to original method if no data file exists
+                    signal_file_info = helper.get_signal_file_info_from_csv(
+                        csv_path, "sig_test"
+                    )
+
+                if verbose:
+                    print(
+                        f"Found {len(signal_file_info)} signal files for per-signal ROC plotting"
+                    )
+                    print(f"Background test event count: {bkg_count}")
+                    for info in signal_file_info:
+                        print(
+                            f"  {info['sig_filename']}: {info['events_count']} events (indices {bkg_count + info['start_idx']}:{bkg_count + info['end_idx']})"
+                        )
+
+                # Define the loss component prefixes to search for
+                loss_components = ["loss", "reco", "kl", "emd", "l1", "l2"]
+
+                # Generate ROC plot for each signal file
+                for signal_info in signal_file_info:
+                    sig_filename = signal_info["sig_filename"]
+                    sig_start_idx = bkg_count + signal_info["start_idx"]
+                    sig_end_idx = bkg_count + signal_info["end_idx"]
+
+                    if verbose:
+                        print(
+                            f"Processing signal file: {sig_filename} (indices {sig_start_idx}:{sig_end_idx})"
+                        )
+
+                    # Create ground truth labels for this specific signal vs all backgrounds
+                    # Background events are labeled as 0, this specific signal events as 1
+                    per_signal_ground_truth = np.zeros(
+                        bkg_count + signal_info["events_count"]
+                    )
+                    per_signal_ground_truth[bkg_count:] = 1
+
+                    plt.figure(figsize=(8, 6))
+
+                    for component in loss_components:
+                        file_path = os.path.join(output_dir, f"{component}_test.npy")
+                        if not os.path.exists(file_path):
+                            continue
+
+                        # Load loss scores and extract data for this signal vs backgrounds
+                        full_data = np.load(file_path)
+                        if full_data.ndim > 1:
+                            full_data = full_data.flatten()
+
+                        # Validate array bounds before extraction
+                        if sig_end_idx > len(full_data):
+                            if verbose:
+                                print(
+                                    f"Warning: Signal indices {sig_start_idx}:{sig_end_idx} exceed data length {len(full_data)} for {component} and {sig_filename}, skipping"
+                                )
+                            continue
+
+                        # Extract background losses and this specific signal's losses
+                        bkg_losses = full_data[:bkg_count]
+                        signal_losses = full_data[sig_start_idx:sig_end_idx]
+                        per_signal_data = np.concatenate([bkg_losses, signal_losses])
+
+                        # Check length consistency
+                        if len(per_signal_data) != len(per_signal_ground_truth):
+                            if verbose:
+                                print(
+                                    f"Warning: Length mismatch for {component} and {sig_filename}, skipping"
+                                )
+                                print(
+                                    f"  Data length: {len(per_signal_data)}, Ground truth length: {len(per_signal_ground_truth)}"
+                                )
+                                print(
+                                    f"  Full data length: {len(full_data)}, Background count: {bkg_count}"
+                                )
+                                print(
+                                    f"  Signal indices: {sig_start_idx}:{sig_end_idx}, Signal events: {sig_end_idx - sig_start_idx}"
+                                )
+                            continue
+
+                        # Compute ROC curve and AUC
+                        fpr, tpr, thresholds = roc_curve(
+                            per_signal_ground_truth, per_signal_data
+                        )
+                        roc_auc = auc(fpr, tpr)
+
+                        # Output AUC and TPR at specific FPR thresholds for verbose mode
+                        if (
+                            verbose and component == "loss"
+                        ):  # Only output for main loss component to avoid spam
+                            print(
+                                f"  {sig_filename} - {component.upper()} AUC: {roc_auc:.4f}"
+                            )
+                            target_fpr = [1e-4, 1e-3, 1e-2]
+                            for threshold in target_fpr:
+                                if threshold <= fpr.max() and threshold >= fpr.min():
+                                    # Interpolate to find TPR at the desired FPR
+                                    tpr_at_fpr = np.interp(threshold, fpr, tpr)
+                                    print(
+                                        f"    TPR at FPR {threshold:.1e}: {tpr_at_fpr:.4f}"
+                                    )
+                                else:
+                                    print(
+                                        f"    TPR at FPR {threshold:.1e}: N/A (FPR out of range)"
+                                    )
+
+                        # Plot the ROC curve
+                        plt.plot(
+                            fpr,
+                            tpr,
+                            label=f"{component.capitalize()} AUC = {roc_auc:.2f}",
+                            lw=2,
+                        )
+
+                    plt.plot([0, 1], [0, 1], "k--", lw=2, label="Random Guess")
+                    plt.xlabel("False Positive Rate")
+                    plt.ylabel("True Positive Rate")
+                    plt.title(f"ROC Curve - {config.project_name} - {sig_filename}")
+                    plt.legend(loc="best")
+                    plt.tight_layout()
+
+                    # Save the per-signal ROC plot
+                    per_signal_filename = os.path.join(
+                        paths["output_path"], "plots", "loss", f"roc_{sig_filename}.pdf"
+                    )
+                    plt.savefig(per_signal_filename)
+                    plt.close()
+
+                    if verbose:
+                        print(f"Saved per-signal ROC plot: {per_signal_filename}")
+
+            except Exception as e:
+                print(f"Error generating per-signal ROC plots: {e}")
+                if verbose:
+                    import traceback
+
+                    traceback.print_exc()
 
     # Create ROC overlay if enabled
     if hasattr(config, "overlay_roc") and config.overlay_roc:
@@ -940,3 +1107,286 @@ def plot_roc_curve(config, paths, verbose: bool = False):
             print(f"ROC overlay plot saved to {overlay_filename}")
 
         plt.close()
+
+
+def plot_test_loss_histogram(config, paths, loss_component="loss_test", verbose=False):
+    """
+    Generate histogram plots for test loss components with generator and signal labels.
+
+    This function creates TWO histogram visualizations of test loss values:
+    1. Standard histogram plot with signal histogram pushed to the background
+    2. Line plot version with background histograms and signal as a red line on top
+
+    Both plots are color-coded by generator type (Herwig, Pythia, Sherpa) and
+    signal vs background classification, using the same color scheme as the latent space plots.
+
+    Parameters
+    ----------
+    config : object
+        Configuration object containing parameters like input_level and project_name
+    paths : dict
+        Dictionary containing paths, particularly output_path and data_path
+    loss_component : str, optional
+        Name of the loss component file to plot (without .npy extension), default is "loss_test"
+    verbose : bool, optional
+        Whether to print progress and debugging information, default is False
+
+    Notes
+    -----
+    The function uses the same color scheme as latent space plots:
+    - Green: Herwig background
+    - Blue: Pythia background
+    - Yellow: Sherpa background
+    - Red: Signal samples
+
+    Generates two output files:
+    - {loss_component}_histogram.pdf: Standard overlapping histograms (signal in back)
+    - {loss_component}_histogram_line.pdf: Background histograms + signal as line plot
+    """
+    if verbose:
+        print(f"Creating test loss histogram for {loss_component}...")
+
+    try:
+        # Load test loss data
+        loss_file_path = os.path.join(
+            paths["output_path"], "results", f"{loss_component}.npy"
+        )
+        if not os.path.exists(loss_file_path):
+            if verbose:
+                print(f"Loss file {loss_file_path} not found, skipping histogram plot")
+            return
+
+        loss_data = np.load(loss_file_path)
+
+        # Load test labels (signal vs background)
+        label_path = os.path.join(
+            paths["output_path"], "results", f"test_{config.input_level}_label.npy"
+        )
+        if not os.path.exists(label_path):
+            if verbose:
+                print(f"Label file {label_path} not found, skipping histogram plot")
+            return
+
+        labels = np.load(label_path)
+
+        # Load generator labels for background samples
+        gen_label_path = os.path.join(
+            paths["data_path"],
+            config.file_type,
+            "tensors",
+            "processed",
+            f"test_gen_label_{config.input_level}.npy",
+        )
+        if not os.path.exists(gen_label_path):
+            if verbose:
+                print(
+                    f"Generator label file {gen_label_path} not found, skipping histogram plot"
+                )
+            return
+
+        gen_labels = np.load(gen_label_path)
+
+        # Ensure data consistency
+        n_background = np.sum(labels == 0)
+        _n_signal = np.sum(labels == 1)
+
+        if len(gen_labels) != n_background:
+            if verbose:
+                print(
+                    f"Generator labels length ({len(gen_labels)}) doesn't match background samples ({n_background})"
+                )
+            return
+
+        if len(loss_data) != len(labels):
+            if verbose:
+                print(
+                    f"Loss data length ({len(loss_data)}) doesn't match label length ({len(labels)})"
+                )
+            return
+
+        # Flatten loss data if necessary
+        if loss_data.ndim > 1:
+            loss_data = loss_data.flatten()
+
+        # Separate background and signal loss values
+        background_mask = labels == 0
+        signal_mask = labels == 1
+
+        background_loss = loss_data[background_mask]
+        signal_loss = loss_data[signal_mask]
+
+        # Separate background by generator type
+        herwig_mask = gen_labels == 0
+        pythia_mask = gen_labels == 1
+        sherpa_mask = gen_labels == 2
+
+        herwig_loss = background_loss[herwig_mask]
+        pythia_loss = background_loss[pythia_mask]
+        sherpa_loss = background_loss[sherpa_mask]
+
+        # Create histogram plot
+        plt.figure(figsize=(10, 6))
+
+        # Determine histogram range and bins
+        all_loss_values = np.concatenate(
+            [herwig_loss, pythia_loss, sherpa_loss, signal_loss]
+        )
+        hist_range = (
+            np.percentile(all_loss_values, 1),
+            np.percentile(all_loss_values, 99),
+        )
+        bins = 50
+
+        # === PLOT 1: Standard histogram with signal pushed to back ===
+        plt.figure(figsize=(10, 6))
+
+        # Plot histograms with same colors as latent space plots
+        alpha = 0.7
+
+        # Plot signal FIRST so it appears in the back
+        if len(signal_loss) > 0:
+            plt.hist(
+                signal_loss,
+                bins=bins,
+                range=hist_range,
+                alpha=alpha,
+                color="red",
+                label=f"Signal (n={len(signal_loss)})",
+                density=True,
+            )
+
+        # Then plot background histograms on top
+        if len(herwig_loss) > 0:
+            plt.hist(
+                herwig_loss,
+                bins=bins,
+                range=hist_range,
+                alpha=alpha,
+                color="green",
+                label=f"Herwig (n={len(herwig_loss)})",
+                density=True,
+            )
+
+        if len(pythia_loss) > 0:
+            plt.hist(
+                pythia_loss,
+                bins=bins,
+                range=hist_range,
+                alpha=alpha,
+                color="blue",
+                label=f"Pythia (n={len(pythia_loss)})",
+                density=True,
+            )
+
+        if len(sherpa_loss) > 0:
+            plt.hist(
+                sherpa_loss,
+                bins=bins,
+                range=hist_range,
+                alpha=alpha,
+                color="yellow",
+                label=f"Sherpa (n={len(sherpa_loss)})",
+                density=True,
+            )
+
+        plt.xlabel(f"{loss_component.replace('_test', '').title()} Loss")
+        plt.ylabel("Density")
+        plt.title(
+            f"{config.project_name} - {loss_component.replace('_test', '').title()} Loss Distribution"
+        )
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+
+        # Save the standard plot
+        save_path = os.path.join(
+            paths["output_path"], "plots", "loss", f"{loss_component}_histogram.pdf"
+        )
+        plt.savefig(save_path, format="pdf")
+        plt.close()
+
+        if verbose:
+            print(f"Test loss histogram saved to: {save_path}")
+
+        # === PLOT 2: Background histograms + signal as line plot ===
+        plt.figure(figsize=(10, 6))
+
+        # Plot background histograms
+        if len(herwig_loss) > 0:
+            plt.hist(
+                herwig_loss,
+                bins=bins,
+                range=hist_range,
+                alpha=alpha,
+                color="green",
+                label=f"Herwig (n={len(herwig_loss)})",
+                density=True,
+            )
+
+        if len(pythia_loss) > 0:
+            plt.hist(
+                pythia_loss,
+                bins=bins,
+                range=hist_range,
+                alpha=alpha,
+                color="blue",
+                label=f"Pythia (n={len(pythia_loss)})",
+                density=True,
+            )
+
+        if len(sherpa_loss) > 0:
+            plt.hist(
+                sherpa_loss,
+                bins=bins,
+                range=hist_range,
+                alpha=alpha,
+                color="yellow",
+                label=f"Sherpa (n={len(sherpa_loss)})",
+                density=True,
+            )
+
+        # Plot signal as a line on top
+        if len(signal_loss) > 0:
+            # Calculate histogram for signal to get bin centers and heights
+            signal_counts, bin_edges = np.histogram(
+                signal_loss, bins=bins, range=hist_range, density=True
+            )
+            bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+
+            # Plot as a line
+            plt.plot(
+                bin_centers,
+                signal_counts,
+                color="red",
+                linewidth=2.5,
+                label=f"Signal (n={len(signal_loss)})",
+                marker="o",
+                markersize=3,
+                alpha=0.9,
+            )
+
+        plt.xlabel(f"{loss_component.replace('_test', '').title()} Loss")
+        plt.ylabel("Density")
+        plt.title(
+            f"{config.project_name} - {loss_component.replace('_test', '').title()} Loss Distribution (Line)"
+        )
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+
+        # Save the line plot version
+        save_path_line = os.path.join(
+            paths["output_path"],
+            "plots",
+            "loss",
+            f"{loss_component}_histogram_line.pdf",
+        )
+        plt.savefig(save_path_line, format="pdf")
+        plt.close()
+
+        if verbose:
+            print(f"Test loss histogram (line version) saved to: {save_path_line}")
+
+    except Exception as e:
+        if verbose:
+            print(f"Error creating test loss histogram: {e}")

@@ -17,7 +17,7 @@ def set_config(c):
     c.input_level                  = "constituent"
     c.input_features               = "4momentum_btag"
     c.model_init                   = "xavier"
-    c.loss_function                = "VAEFlowLoss"
+    c.loss_function                = "VAELoss"
     c.optimizer                    = "adamw"
     c.epochs                       = 2
     c.lr                           = 0.001
@@ -52,6 +52,12 @@ def set_config(c):
     c.overlay_roc_save_location    = "overlay_roc"
     c.overlay_roc_filename         = "combined_roc.pdf"
 
+
+# === Test loss histogram configuration ===
+    c.plot_test_loss_histogram     = False  # Set to True to include test loss histogram in standard plotting
+    c.plot_only_test_loss_histogram = True  # Set to True to skip all other plots and only generate test loss histogram
+    c.test_loss_histogram_component = "loss_test"  # Which loss component to plot (e.g., "loss_test", "kl_test", "reco_test")
+
 # === Parameter annealing configuration ===
     c.annealing_params = {
         "reg_param": {
@@ -77,3 +83,8 @@ def set_config(c):
     c.deterministic_algorithm      = False
     c.separate_model_saving        = False
 
+    c.plot_roc_per_signal          = True
+    c.skip_to_roc                  = False
+    c.subsample_plot               = False
+    c.use_amp                      = False
+    c.use_ddp                      = False
